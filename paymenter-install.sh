@@ -1,3 +1,4 @@
+cat <<'SCRIPT_EOF' > paymenter-install.sh
 #!/usr/bin/env bash
 # Paymenter one-command installer (Ubuntu 22.04/24.04, Debian 12).
 #   sudo bash paymenter-install.sh
@@ -36,6 +37,28 @@ ask_secret() {
 }
 yesno() { local a; read -r -p "$1 [Y/n]: " a </dev/tty; case "${a:-y}" in y|Y|yes) return 0 ;; *) return 1 ;; esac; }
 rand() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${1:-24}"; }
+
+has_systemd() {
+  [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
+}
+
+svc_start() {
+  local svc="$1"
+  if has_systemd; then
+    systemctl enable --now "$svc" >>"$LOG" 2>&1 || true
+  else
+    service "$svc" start >>"$LOG" 2>&1 || true
+  fi
+}
+
+svc_reload_or_restart() {
+  local svc="$1"
+  if has_systemd; then
+    systemctl reload "$svc" >>"$LOG" 2>&1 || systemctl restart "$svc" >>"$LOG" 2>&1
+  else
+    service "$svc" reload >>"$LOG" 2>&1 || service "$svc" restart >>"$LOG" 2>&1 || service "$svc" start >>"$LOG" 2>&1
+  fi
+}
 
 banner() {
   clear 2>/dev/null || true
@@ -92,12 +115,21 @@ install_packages() {
     curl -fsSL https://deb.nodesource.com/setup_20.x | bash - >>"$LOG" 2>&1
     apt-get install -y nodejs >>"$LOG" 2>&1 || warn "Node.js install failed - theme builds will need it later"
   fi
-  systemctl enable --now mariadb redis-server nginx php8.3-fpm >>"$LOG" 2>&1 || true
+
+  mkdir -p /run/mysqld && chown mysql:mysql /run/mysqld 2>/dev/null || true
+  for svc in mariadb redis-server nginx php8.3-fpm cron; do
+    svc_start "$svc"
+  done
   ok "System packages ready"
 }
 
 setup_database() {
   say "Creating the database..."
+  if ! mysqladmin ping --silent >/dev/null 2>&1; then
+    mkdir -p /run/mysqld && chown mysql:mysql /run/mysqld 2>/dev/null || true
+    svc_start mariadb
+    sleep 2
+  fi
   DB_NAME="paymenter"; DB_USER="paymenter"; DB_PASS="$(rand 24)"
   mysql -u root <<SQL >>"$LOG" 2>&1 || die "Database setup failed (see $LOG)"
 CREATE DATABASE IF NOT EXISTS \`$DB_NAME\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
@@ -165,8 +197,21 @@ RestartSec=5s
 [Install]
 WantedBy=multi-user.target
 UNIT
-  systemctl daemon-reload
-  systemctl enable --now paymenter.service >>"$LOG" 2>&1 || warn "Queue worker did not start"
+  if has_systemd; then
+    systemctl daemon-reload
+    systemctl enable --now paymenter.service >>"$LOG" 2>&1 || warn "Queue worker did not start"
+  else
+    svc_start cron
+    pkill -f "artisan queue:work" 2>/dev/null || true
+    nohup sudo -u www-data php8.3 "$INSTALL_DIR/artisan" queue:work --sleep=3 --tries=3 >/var/log/paymenter-queue.log 2>&1 &
+    cat >/usr/local/bin/start-paymenter.sh <<STARTHELPER
+#!/usr/bin/env bash
+mkdir -p /run/mysqld && chown mysql:mysql /run/mysqld 2>/dev/null || true
+for svc in mariadb redis-server php8.3-fpm nginx cron; do service "\$svc" start; done
+pgrep -f "artisan queue:work" >/dev/null || nohup sudo -u www-data php8.3 $INSTALL_DIR/artisan queue:work --sleep=3 --tries=3 >/var/log/paymenter-queue.log 2>&1 &
+STARTHELPER
+    chmod +x /usr/local/bin/start-paymenter.sh
+  fi
   ok "Cron + queue worker running"
 }
 
@@ -194,7 +239,7 @@ server {
 }
 NGX
   ln -sf /etc/nginx/sites-available/paymenter.conf /etc/nginx/sites-enabled/paymenter.conf
-  nginx -t >>"$LOG" 2>&1 && systemctl reload nginx || die "Nginx config test failed (see $LOG)"
+  nginx -t >>"$LOG" 2>&1 && svc_reload_or_restart nginx || die "Nginx config test failed (see $LOG)"
   ok "Nginx ready on http://$DOMAIN"
 }
 
@@ -320,3 +365,5 @@ while true; do
     *) warn "Invalid option"; sleep 1 ;;
   esac
 done
+SCRIPT_EOF
+chmod +x paymenter-install.sh
